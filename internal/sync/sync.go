@@ -402,7 +402,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 			shouldDownload = true
 		} else if stateFile != nil {
 			// Check if remote is newer than our last known state
-			if remoteObj.LastModified.After(stateFile.Uploaded) {
+			if s.remoteNewer(ctx, localPath, remoteObj, stateFile) {
 				// Remote was updated after we last uploaded
 				// Check if local was also modified
 				localHash, _ := HashFile(filepath.Join(s.claudeDir, localPath))
@@ -582,6 +582,20 @@ func (s *Syncer) mergeHistory(ctx context.Context, remoteKey string) error {
 		return nil // remote adds nothing
 	}
 	return writeHistoryFile(historyPath, mergeHistoryEntries(local, remote))
+}
+
+// remoteNewer reports whether the remote object changed since our last upload.
+// Remote LastModified has 1-second resolution (WebDAV, S3/R2) while Uploaded is
+// sub-second, so compare at second granularity. Within the same second the
+// timestamps cannot tell our own upload from another machine's, so decide by
+// content: fetch it and compare the plaintext hash with the state hash.
+func (s *Syncer) remoteNewer(ctx context.Context, relPath string, remote storage.ObjectInfo, st *FileState) bool {
+	r, u := remote.LastModified.Truncate(time.Second), st.Uploaded.Truncate(time.Second)
+	if !r.Equal(u) {
+		return r.After(u)
+	}
+	data, err := s.fetchRemote(ctx, relPath, remote.Key)
+	return err != nil || HashBytes(data) != st.Hash
 }
 
 // fetchRemote downloads, decrypts, decompresses and path-resolves a remote object.

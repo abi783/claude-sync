@@ -663,3 +663,48 @@ func TestPullSetsRestrictivePermissions(t *testing.T) {
 		t.Errorf("Expected dir mode 0700, got %o", got)
 	}
 }
+
+// Remote LastModified has 1s resolution; Uploaded is sub-second. A change by
+// another machine within our upload's second must still be pulled, and our own
+// upload must not be re-downloaded.
+func TestPullSameSecondTimestamps(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*testEnv, string) {
+		env := setupTestEnv(t)
+		writeFile(t, env.claudeDir, "CLAUDE.md", "# mine")
+		if _, err := env.syncer.Push(ctx); err != nil {
+			t.Fatalf("Push failed: %v", err)
+		}
+		st := env.syncer.state.GetFile("CLAUDE.md")
+		st.Uploaded = st.Uploaded.Truncate(time.Second).Add(700 * time.Millisecond)
+		return env, "CLAUDE.md.age"
+	}
+	stamp := func(env *testEnv, key string) {
+		o := env.store.objects[key]
+		o.lastModified = env.syncer.state.GetFile("CLAUDE.md").Uploaded.Truncate(time.Second)
+		env.store.objects[key] = o
+	}
+
+	t.Run("other machine in same second is pulled", func(t *testing.T) {
+		env, key := setup(t)
+		enc, _ := env.syncer.encryptor.Encrypt([]byte("# theirs"))
+		_ = env.store.Upload(ctx, key, enc)
+		stamp(env, key)
+		res, err := env.syncer.Pull(ctx)
+		if err != nil || len(res.Downloaded) != 1 {
+			t.Fatalf("want 1 download, got %v err %v", res.Downloaded, err)
+		}
+		if got := readFile(t, env.claudeDir, "CLAUDE.md"); got != "# theirs" {
+			t.Errorf("got %q", got)
+		}
+	})
+
+	t.Run("own upload in same second is not re-downloaded", func(t *testing.T) {
+		env, key := setup(t)
+		stamp(env, key)
+		res, err := env.syncer.Pull(ctx)
+		if err != nil || len(res.Downloaded) != 0 {
+			t.Fatalf("want 0 downloads, got %v err %v", res.Downloaded, err)
+		}
+	})
+}
