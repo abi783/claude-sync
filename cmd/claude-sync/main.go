@@ -75,6 +75,7 @@ func main() {
 		mcpCmd(),
 		autoCmd(),
 		pathsCmd(),
+		daemonCmd(),
 		desktopCmd(),
 	)
 
