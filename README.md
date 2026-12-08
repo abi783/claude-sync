@@ -310,6 +310,37 @@ claude-sync changelog            # Show recent releases
 claude-sync changelog --limit 5  # Show last 5 releases
 ```
 
+## Desktop app sync (fork)
+
+Opt-in sync of the Claude desktop app's Code session index
+(`~/Library/Application Support/Claude/claude-code-sessions/<account>/<org>/local_*.json`)
+so sessions appear in the desktop sidebar on every device. It is stored remotely
+under `_desktop/` with its own state file (`~/.claude-sync/state-desktop.json`),
+and absolute home paths inside the index files are rewritten per device.
+
+```bash
+claude-sync desktop enable   # opt in (push/pull/status then include the desktop root)
+claude-sync pull             # first pull MUST be manual; the daemon refuses to start without it
+claude-sync daemon install   # macOS launchd agent: push every 30s, pull on wake / every 2 min
+claude-sync daemon status    # launchd state + recent log (~/.claude-sync/daemon.log)
+claude-sync daemon uninstall
+```
+
+`daemon install` copies the binary to `~/.claude-sync/bin/claude-sync` and removes
+the `auto` SessionStart/Stop hooks (the daemon replaces them). `history.jsonl` is
+union-merged on pull instead of producing a `.conflict` copy. Concurrent runs are
+guarded by `~/.claude-sync/sync.lock`; the CLI fails fast with "retry" if the daemon
+is mid-cycle.
+
+Risks:
+
+- The desktop index format is undocumented and may change; that is why this is opt-in.
+- The app may overwrite pulled index files for sessions it has open; you may need to restart the app to see them.
+- Worktree `cwd`s outside your home directory are not rewritten.
+- launchd has no shell environment, so env-based credentials (e.g. GCS Application Default Credentials) may be missing.
+- Windows is not supported yet (`daemon install` prints a `schtasks` workaround).
+- Clock skew between devices can mis-order "newer" detection; keep clocks synced.
+
 ## Exclude Patterns
 
 Skip specific files or directories during sync by adding exclude patterns to your config (`~/.claude-sync/config.yaml`):
