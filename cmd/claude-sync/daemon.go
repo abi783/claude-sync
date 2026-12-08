@@ -116,8 +116,22 @@ func buildSyncers(cfg *config.Config, strict bool, logf func(string, ...any)) ([
 	return ready, nil
 }
 
+// logErrOnce logs err only when it differs from the last one for key; nil clears it.
+func logErrOnce(errs map[string]string, key string, err error, logf func(string, ...any)) {
+	if err == nil {
+		delete(errs, key)
+	} else if errs[key] != err.Error() {
+		errs[key] = err.Error()
+		logf("%s error: %v", key, err)
+	}
+}
+
 // daemonCycle runs one locked sync pass over every root, main before desktop.
-func daemonCycle(ctx context.Context, cfg *config.Config, pull bool, logf func(string, ...any)) {
+//
+// errs remembers the last error per root+operation so a persistent failure
+// (e.g. desktop dir missing) is logged once per outage, not every cycle.
+func daemonCycle(ctx context.Context, cfg *config.Config, pull bool, errs map[string]string, logf func(string, ...any)) {
+	report := func(key string, err error) { logErrOnce(errs, key, err, logf) }
 	release, err := sync.AcquireLock(config.ConfigDirPath())
 	if err != nil {
 		logf("skip cycle: %v", err)
@@ -131,16 +145,20 @@ func daemonCycle(ctx context.Context, cfg *config.Config, pull bool, logf func(s
 	}
 	for _, s := range syncers {
 		if pull {
-			if res, err := s.Pull(ctx); err != nil {
-				logf("%s pull error: %v", s.name, err)
-			} else if n := len(res.Downloaded) + len(res.Conflicts) + len(res.Errors); n > 0 {
-				logf("%s pull: %d downloaded, %d conflicts, %d errors", s.name, len(res.Downloaded), len(res.Conflicts), len(res.Errors))
+			res, err := s.Pull(ctx)
+			report(s.name+" pull", err)
+			if err == nil {
+				if n := len(res.Downloaded) + len(res.Conflicts) + len(res.Errors); n > 0 {
+					logf("%s pull: %d downloaded, %d conflicts, %d errors", s.name, len(res.Downloaded), len(res.Conflicts), len(res.Errors))
+				}
 			}
 		}
-		if res, err := s.Push(ctx); err != nil {
-			logf("%s push error: %v", s.name, err)
-		} else if n := len(res.Uploaded) + len(res.Deleted) + len(res.Errors); n > 0 {
-			logf("%s push: %d uploaded, %d deleted, %d errors", s.name, len(res.Uploaded), len(res.Deleted), len(res.Errors))
+		res, err := s.Push(ctx)
+		report(s.name+" push", err)
+		if err == nil {
+			if n := len(res.Uploaded) + len(res.Deleted) + len(res.Errors); n > 0 {
+				logf("%s push: %d uploaded, %d deleted, %d errors", s.name, len(res.Uploaded), len(res.Deleted), len(res.Errors))
+			}
 		}
 	}
 }
@@ -171,6 +189,7 @@ func daemonRun() error {
 	logf("daemon started (interval %s)", daemonInterval)
 
 	var lastPull time.Time
+	errs := map[string]string{}
 	lastTick := time.Now()
 	for {
 		now := time.Now()
@@ -180,7 +199,7 @@ func daemonRun() error {
 		if c, err := config.Load(); err == nil {
 			cfg = c
 		}
-		daemonCycle(ctx, cfg, pull, logf)
+		daemonCycle(ctx, cfg, pull, errs, logf)
 		if pull {
 			lastPull = now
 		}
