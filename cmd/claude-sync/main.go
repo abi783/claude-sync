@@ -1023,6 +1023,12 @@ func pushCmd() *cobra.Command {
 				return err
 			}
 
+			release, err := sync.AcquireLock(config.ConfigDirPath())
+			if err != nil {
+				return err
+			}
+			defer release()
+
 			syncer, err := sync.NewSyncer(cfg, quiet)
 			if err != nil {
 				return err
@@ -1137,6 +1143,12 @@ Examples:
 			if err != nil {
 				return err
 			}
+
+			release, err := sync.AcquireLock(config.ConfigDirPath())
+			if err != nil {
+				return err
+			}
+			defer release()
 
 			syncer, err := sync.NewSyncer(cfg, quiet)
 			if err != nil {

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -52,7 +53,14 @@ type Syncer struct {
 	onProgress ProgressFunc
 	cfg        *config.Config
 	paths      *PathMapper
+	settle     time.Duration // skip uploading files modified within this window
 }
+
+// errSkipUpload marks a file deferred to a later push (not an error).
+var errSkipUpload = errors.New("upload deferred")
+
+// SetSettle makes Push defer files modified within d (they may still be mid-write).
+func (s *Syncer) SetSettle(d time.Duration) { s.settle = d }
 
 type SyncResult struct {
 	Uploaded   []string
@@ -226,6 +234,9 @@ func (s *Syncer) Push(ctx context.Context) (*SyncResult, error) {
 				})
 
 				if err := s.uploadFile(ctx, change.Path); err != nil {
+					if errors.Is(err, errSkipUpload) {
+						return
+					}
 					s.progress(ProgressEvent{
 						Action: "upload",
 						Path:   change.Path,
@@ -424,11 +435,19 @@ func (s *Syncer) Status(ctx context.Context) ([]FileChange, error) {
 func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 	fullPath := filepath.Join(s.claudeDir, relativePath)
 
-	// Read file
+	// Stat before read so the recorded mtime can never be newer than the bytes hashed.
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
+	if s.settle > 0 && time.Since(info.ModTime()) < s.settle {
+		return errSkipUpload
+	}
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
+	hash := HashBytes(data) // hash exactly what was read, before any path rewriting
 
 	// Replace machine-specific paths with portable tokens in session content
 	if IsPortableContentPath(relativePath) {
@@ -453,9 +472,6 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 		return fmt.Errorf("failed to upload: %w", err)
 	}
 
-	// Update state
-	info, _ := os.Stat(fullPath)
-	hash, _ := HashFile(fullPath)
 	s.state.UpdateFile(relativePath, info, hash)
 	s.state.MarkUploaded(relativePath)
 
@@ -502,22 +518,40 @@ func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey strin
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	// Transcripts can contain secrets echoed by tools: keep them user-only
-	if err := os.WriteFile(fullPath, data, 0600); err != nil {
+	// Write atomically (temp file + rename) so readers never see a partial file.
+	// Transcripts can contain secrets echoed by tools: keep them user-only.
+	tmp, err := os.CreateTemp(dir, ".claude-sync-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }() // no-op after a successful rename
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to write file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to write file: %w", err)
 	}
 
 	// Restore original modification time if provided
 	if originalMtime != nil {
-		if err := os.Chtimes(fullPath, *originalMtime, *originalMtime); err != nil {
+		if err := os.Chtimes(tmpPath, *originalMtime, *originalMtime); err != nil {
 			// Log but don't fail - mtime restoration is best-effort
 			s.log("Warning: failed to restore mtime for %s: %v", relativePath, err)
 		}
 	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		return fmt.Errorf("failed to write file: %w", err)
+	}
 
 	// Update state
 	info, _ := os.Stat(fullPath)
-	hash, _ := HashFile(fullPath)
+	hash := HashBytes(data)
 	s.state.UpdateFile(relativePath, info, hash)
 	s.state.MarkUploaded(relativePath)
 

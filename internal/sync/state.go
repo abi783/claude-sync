@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -202,6 +203,56 @@ func (s *SyncState) SetMCPBaseline(servers MCPServers) error {
 	return nil
 }
 
+// HashBytes returns the hex SHA-256 of data.
+func HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// LoadStateFile loads (or creates) a state that persists to the given path.
+func LoadStateFile(path string) (*SyncState, error) {
+	state, err := loadStateFromPath(path)
+	if err != nil {
+		return nil, err
+	}
+	state.savePath = path
+	return state, nil
+}
+
+// ErrLocked is returned by AcquireLock when another sync holds the lock.
+var ErrLocked = errors.New("another claude-sync (daemon or CLI) is syncing, retry in a moment")
+
+const (
+	lockFileName = "sync.lock"
+	lockStaleAge = 10 * time.Minute
+)
+
+// AcquireLock takes the process-wide sync lock in dir (O_EXCL lock file holding
+// the pid). A lock file untouched for lockStaleAge is considered abandoned.
+func AcquireLock(dir string) (release func(), err error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(dir, lockFileName)
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		fi, statErr := os.Stat(lockPath)
+		if statErr == nil && time.Since(fi.ModTime()) < lockStaleAge {
+			return nil, ErrLocked
+		}
+		_ = os.Remove(lockPath) // stale (or vanished): retry once
+	}
+	return nil, ErrLocked
+}
+
 func HashFile(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -322,12 +373,16 @@ func (s *SyncState) DetectChanges(claudeDir string, syncPaths []string, excludeF
 	// Check for new or modified files
 	for relPath, info := range localFiles {
 		fullPath := filepath.Join(claudeDir, relPath)
+
+		existing := s.GetFile(relPath)
+		// Fast path: same size and mtime as recorded means unchanged; skip hashing.
+		if existing != nil && existing.Size == info.Size() && existing.ModTime.Equal(info.ModTime()) {
+			continue
+		}
 		hash, err := HashFile(fullPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to hash %s: %w", relPath, err)
 		}
-
-		existing := s.GetFile(relPath)
 		if existing == nil {
 			changes = append(changes, FileChange{
 				Path:      relPath,
