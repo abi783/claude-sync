@@ -1027,6 +1027,7 @@ func pushCmd() *cobra.Command {
 
 			release, err := sync.AcquireLock(config.ConfigDirPath())
 			if err != nil {
+				cmd.SilenceUsage = true // a busy lock is not a usage error
 				return err
 			}
 			defer release()
@@ -1154,6 +1155,7 @@ Examples:
 
 			release, err := sync.AcquireLock(config.ConfigDirPath())
 			if err != nil {
+				cmd.SilenceUsage = true // a busy lock is not a usage error
 				return err
 			}
 			defer release()

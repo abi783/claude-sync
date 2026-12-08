@@ -1,11 +1,17 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/tawanorg/claude-sync/internal/config"
+	"github.com/tawanorg/claude-sync/internal/sync"
 )
 
 func TestNeedsPull(t *testing.T) {
@@ -83,5 +89,47 @@ func TestDaemonInstallUninstall(t *testing.T) {
 	daemonGOOS = "windows"
 	if err := daemonInstall(); err == nil {
 		t.Fatal("expected unsupported error")
+	}
+}
+
+func TestLogErrOnce(t *testing.T) {
+	var lines []string
+	logf := func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) }
+	errs := map[string]string{}
+	e := errors.New("desktop sessions dir unavailable")
+	for i := 0; i < 3; i++ {
+		logErrOnce(errs, "desktop push", e, logf)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("outage logged %d times, want 1: %v", len(lines), lines)
+	}
+	logErrOnce(errs, "desktop push", nil, logf) // recovered
+	logErrOnce(errs, "desktop push", e, logf)   // new outage
+	if len(lines) != 2 {
+		t.Fatalf("new outage should log again: %v", lines)
+	}
+}
+
+// A busy lock is not a usage error: cobra must not print usage for it.
+func TestLockHeldSilencesUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := config.ConfigDirPath()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.ConfigFilePath(), []byte("storage:\n  provider: webdav\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	release, err := sync.AcquireLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, c := range []*cobra.Command{pushCmd(), pullCmd()} {
+		err := c.RunE(c, nil)
+		if !errors.Is(err, sync.ErrLocked) || !c.SilenceUsage {
+			t.Errorf("%s: err=%v SilenceUsage=%v", c.Use, err, c.SilenceUsage)
+		}
 	}
 }
