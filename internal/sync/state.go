@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tawanorg/claude-sync/internal/config"
@@ -245,12 +247,31 @@ func AcquireLock(dir string) (release func(), err error) {
 			return nil, err
 		}
 		fi, statErr := os.Stat(lockPath)
-		if statErr == nil && time.Since(fi.ModTime()) < lockStaleAge {
+		if statErr == nil && time.Since(fi.ModTime()) < lockStaleAge && !lockHolderDead(lockPath) {
 			return nil, ErrLocked
 		}
 		_ = os.Remove(lockPath) // stale (or vanished): retry once
 	}
 	return nil, ErrLocked
+}
+
+// lockHolderDead reports whether the pid recorded in the lock file is gone
+// (e.g. a push killed by SIGPIPE/SIGKILL), so it need not wait out lockStaleAge.
+func lockHolderDead(lockPath string) bool {
+	data, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	err = p.Signal(syscall.Signal(0))
+	return errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH)
 }
 
 func HashFile(path string) (string, error) {

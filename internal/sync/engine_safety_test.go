@@ -3,7 +3,9 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -105,4 +107,31 @@ func TestAcquireLock(t *testing.T) {
 		t.Fatalf("stale lock not reclaimed: %v", err)
 	}
 	release3()
+}
+
+func TestAcquireLockTakesOverDeadHolder(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "sync.lock")
+
+	// live holder (this process): fails fast
+	if err := os.WriteFile(lock, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AcquireLock(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("live holder: want ErrLocked, got %v", err)
+	}
+
+	// fresh lock whose holder exited: taken over immediately
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	release, err := AcquireLock(dir)
+	if err != nil {
+		t.Fatalf("dead holder: want takeover, got %v", err)
+	}
+	release()
 }

@@ -659,7 +659,11 @@ func (s *Syncer) writeLocal(relativePath string, data []byte, originalMtime *tim
 		return fmt.Errorf("failed to write file: %w", err)
 	}
 
-	// Update state
+	// Files outside the root's filter (e.g. desktop .conflict copies) stay out of
+	// state, otherwise the next push reads them as deleted.
+	if s.include != nil && !s.include(relativePath) {
+		return nil
+	}
 	info, _ := os.Stat(fullPath)
 	hash := HashBytes(data)
 	s.state.UpdateFile(relativePath, info, hash)

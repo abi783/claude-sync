@@ -161,3 +161,14 @@ func TestDesktopConfigHelpers(t *testing.T) {
 		t.Fatalf("unexpected default: %s", d)
 	}
 }
+
+func TestDesktopConflictCopyNotTracked(t *testing.T) {
+	a, _ := newDesktopEnv(t, newMockStorage(), "/Users/alice")
+	p := "acct/org/local_abc.json.conflict.20260101-000000"
+	if err := a.writeLocal(p, []byte(`{}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if a.state.GetFile(p) != nil {
+		t.Fatal("conflict copy must not enter desktop state (push would delete it remotely)")
+	}
+}
