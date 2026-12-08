@@ -407,6 +407,16 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 				// Check if local was also modified
 				localHash, _ := HashFile(filepath.Join(s.claudeDir, localPath))
 				if localHash != stateFile.Hash {
+					// history.jsonl is append-only: union it instead of conflicting.
+					// State is left alone so the next push uploads the union.
+					if localPath == HistoryFile && s.prefix == "" {
+						if err := s.mergeHistory(ctx, remoteObj.Key); err != nil {
+							result.Errors = append(result.Errors, fmt.Errorf("%s: %w", localPath, err))
+						} else {
+							result.Downloaded = append(result.Downloaded, localPath)
+						}
+						continue
+					}
 					// Conflict: both changed
 					result.Conflicts = append(result.Conflicts, localPath)
 					s.progress(ProgressEvent{
@@ -549,23 +559,50 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 // downloadFile downloads and decrypts a file from remote storage.
 // If originalMtime is non-nil, the file's modification time will be restored to that value.
 func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey string, originalMtime *time.Time) error {
+	data, err := s.fetchRemote(ctx, relativePath, remoteKey)
+	if err != nil {
+		return err
+	}
+	return s.writeLocal(relativePath, data, originalMtime)
+}
+
+// mergeHistory unions the remote history.jsonl into the local one (atomic write,
+// previous file kept as .bak). It does not touch sync state.
+func (s *Syncer) mergeHistory(ctx context.Context, remoteKey string) error {
+	remote, err := s.fetchRemote(ctx, HistoryFile, remoteKey)
+	if err != nil {
+		return err
+	}
+	historyPath := filepath.Join(s.claudeDir, HistoryFile)
+	local, err := os.ReadFile(historyPath)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(MergeHistory(local, remote), local) {
+		return nil // remote adds nothing
+	}
+	return writeHistoryFile(historyPath, mergeHistoryEntries(local, remote))
+}
+
+// fetchRemote downloads, decrypts, decompresses and path-resolves a remote object.
+func (s *Syncer) fetchRemote(ctx context.Context, relativePath, remoteKey string) ([]byte, error) {
 	// Download
 	encrypted, err := s.storage.Download(ctx, remoteKey)
 	if err != nil {
-		return fmt.Errorf("failed to download: %w", err)
+		return nil, fmt.Errorf("failed to download: %w", err)
 	}
 
 	// Decrypt
 	data, err := s.encryptor.Decrypt(encrypted)
 	if err != nil {
-		return fmt.Errorf("failed to decrypt: %w", err)
+		return nil, fmt.Errorf("failed to decrypt: %w", err)
 	}
 
 	// Decompress if gzipped (backward-compatible with uncompressed data)
 	if isGzipped(data) {
 		data, err = gzipDecompress(data)
 		if err != nil {
-			return fmt.Errorf("failed to decompress: %w", err)
+			return nil, fmt.Errorf("failed to decompress: %w", err)
 		}
 	}
 
@@ -573,7 +610,12 @@ func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey strin
 	if s.isPortable(relativePath) {
 		data = s.paths.ResolveContent(relativePath, data)
 	}
+	return data, nil
+}
 
+// writeLocal atomically writes data to relativePath under claudeDir, restores
+// originalMtime if given, and records the file in sync state.
+func (s *Syncer) writeLocal(relativePath string, data []byte, originalMtime *time.Time) error {
 	// Guard against path traversal from crafted remote keys
 	fullPath := filepath.Join(s.claudeDir, relativePath)
 	if !strings.HasPrefix(filepath.Clean(fullPath), filepath.Clean(s.claudeDir)+string(filepath.Separator)) {

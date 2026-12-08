@@ -2,6 +2,7 @@ package sync
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -161,8 +162,16 @@ func loadHistoryLines(historyPath string) ([]existingLine, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	lines, err := parseHistoryLines(f)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", historyPath, err)
+	}
+	return lines, nil
+}
+
+func parseHistoryLines(r io.Reader) ([]existingLine, error) {
 	var lines []existingLine
-	err = forEachLine(f, func(line []byte) {
+	err := forEachLine(r, func(line []byte) {
 		// Every parseable line is preserved verbatim, including empty-display
 		// entries (blank submissions) — a rebuild must not drop existing data.
 		// Only genuinely unparseable JSON is skipped.
@@ -174,10 +183,37 @@ func loadHistoryLines(historyPath string) ([]existingLine, error) {
 		copy(raw, line)
 		lines = append(lines, existingLine{raw: raw, entry: entry})
 	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to read %s: %w", historyPath, err)
+	return lines, err
+}
+
+// mergeHistoryEntries unions two history.jsonl bodies: lines are deduplicated
+// by their raw bytes and ordered by timestamp (stable, local first on ties).
+func mergeHistoryEntries(local, remote []byte) []mergedEntry {
+	seen := make(map[string]bool)
+	var out []mergedEntry
+	for _, body := range [][]byte{local, remote} {
+		lines, _ := parseHistoryLines(bytes.NewReader(body))
+		for _, l := range lines {
+			if seen[string(l.raw)] {
+				continue
+			}
+			seen[string(l.raw)] = true
+			out = append(out, mergedEntry{raw: l.raw, timestamp: l.entry.Timestamp})
+		}
 	}
-	return lines, nil
+	sort.SliceStable(out, func(i, j int) bool { return out[i].timestamp < out[j].timestamp })
+	return out
+}
+
+// MergeHistory returns the deduplicated, timestamp-ordered union of two
+// history.jsonl bodies. It is idempotent: MergeHistory(m, r) == m for m = MergeHistory(l, r).
+func MergeHistory(local, remote []byte) []byte {
+	var buf bytes.Buffer
+	for _, e := range mergeHistoryEntries(local, remote) {
+		buf.Write(e.raw)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes()
 }
 
 func reconstructHistoryEntries(projectsDir string) ([]HistoryEntry, error) {
