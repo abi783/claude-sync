@@ -75,6 +75,7 @@ func main() {
 		mcpCmd(),
 		autoCmd(),
 		pathsCmd(),
+		desktopCmd(),
 	)
 
 	if err := rootCmd.Execute(); err != nil {
@@ -1115,6 +1116,12 @@ func pushCmd() *cobra.Command {
 				}
 			}
 
+			if cfg.DesktopSessions {
+				if err := runDesktopSync(ctx, cfg, false); err != nil {
+					return err
+				}
+			}
+
 			return nil
 		},
 	}
@@ -1259,6 +1266,13 @@ Examples:
 				}
 			}
 
+			// Desktop index runs after the main root
+			if cfg.DesktopSessions {
+				if err := runDesktopSync(ctx, cfg, true); err != nil {
+					return err
+				}
+			}
+
 			// Rebuild prompt history from the freshly-pulled session files.
 			if rebuildHistory && !dryRun {
 				if err := runHistoryRebuild(); err != nil {
@@ -1298,6 +1312,10 @@ func statusCmd() *cobra.Command {
 			changes, err := syncer.Status(ctx)
 			if err != nil {
 				return err
+			}
+
+			if cfg.DesktopSessions {
+				defer printDesktopStatus(ctx, cfg)
 			}
 
 			if len(changes) == 0 {
@@ -3469,4 +3487,89 @@ func pathsResetCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Skip confirmation")
 	return cmd
+}
+
+// Desktop app session index sync (opt-in second root)
+
+func desktopCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "desktop",
+		Short: "Sync the Claude desktop app's session index",
+		Long: `Opt in to syncing the Claude desktop app's session index
+(claude-code-sessions/) so Code sessions show up in the desktop sidebar on
+every device. The format is undocumented; see the README for risks.`,
+	}
+	for _, enable := range []bool{true, false} {
+		enable := enable
+		use, short := "disable", "Stop syncing the desktop session index"
+		if enable {
+			use, short = "enable", "Sync the desktop session index on every push/pull"
+		}
+		cmd.AddCommand(&cobra.Command{
+			Use:   use,
+			Short: short,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cfg, err := config.Load()
+				if err != nil {
+					return err
+				}
+				cfg.DesktopSessions = enable
+				if err := config.Save(cfg); err != nil {
+					return err
+				}
+				fmt.Printf("%s✓%s Desktop session sync %sd.\n", colorGreen, colorReset, use)
+				if enable {
+					fmt.Println("  Run 'claude-sync pull' once manually before installing the daemon.")
+				}
+				return nil
+			},
+		})
+	}
+	return cmd
+}
+
+// runDesktopSync pushes (or pulls) the desktop index root. The caller holds the sync lock.
+func runDesktopSync(ctx context.Context, cfg *config.Config, pull bool) error {
+	syncer, err := sync.NewDesktopSyncer(cfg, quiet)
+	if err != nil {
+		return err
+	}
+	var result *sync.SyncResult
+	verb := "uploaded"
+	if pull {
+		result, err = syncer.Pull(ctx)
+		verb = "downloaded"
+		if result != nil {
+			fmt.Printf("%s✓%s Desktop sessions: %d %s, %d conflicts\n", colorGreen, colorReset, len(result.Downloaded), verb, len(result.Conflicts))
+		}
+	} else {
+		result, err = syncer.Push(ctx)
+		if result != nil {
+			fmt.Printf("%s✓%s Desktop sessions: %d %s, %d deleted\n", colorGreen, colorReset, len(result.Uploaded), verb, len(result.Deleted))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range result.Errors {
+		fmt.Printf("  %s•%s %v\n", colorYellow, colorReset, e)
+	}
+	return nil
+}
+
+func printDesktopStatus(ctx context.Context, cfg *config.Config) {
+	syncer, err := sync.NewDesktopSyncer(cfg, true)
+	if err != nil {
+		fmt.Printf("Desktop sessions: %v\n", err)
+		return
+	}
+	changes, err := syncer.Status(ctx)
+	if err != nil {
+		fmt.Printf("Desktop sessions: %v\n", err)
+		return
+	}
+	fmt.Printf("\nDesktop sessions: %d local change(s)\n", len(changes))
+	for _, c := range changes {
+		fmt.Printf("  %s %s\n", c.Action, c.Path)
+	}
 }

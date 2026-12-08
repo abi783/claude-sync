@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -54,6 +55,55 @@ type Syncer struct {
 	cfg        *config.Config
 	paths      *PathMapper
 	settle     time.Duration // skip uploading files modified within this window
+
+	// Remote namespace and content rules; zero values mean the main ~/.claude root.
+	prefix   string            // remote key prefix (e.g. DesktopPrefix)
+	portable func(string) bool // content path translation gate (default IsPortableContentPath)
+	include  func(string) bool // extra local/remote path filter (nil = everything)
+}
+
+// DesktopPrefix is the remote namespace of the Claude desktop session index.
+const DesktopPrefix = "_desktop/"
+
+// includeDesktopPath admits only local_<uuid>.json files two levels down
+// (<account>/<org>/), plus the directories leading to them. This excludes
+// scheduled-tasks.json, waiting-input/ and .conflict copies.
+func includeDesktopPath(rel string) bool {
+	if ok, _ := path.Match("*/*/local_*.json", rel); ok {
+		return true
+	}
+	return strings.Count(rel, "/") < 2 && !strings.HasSuffix(rel, ".json")
+}
+
+// NewDesktopSyncer syncs the Claude desktop app's session index under "_desktop/"
+// with its own state file. It shares storage, key and path mapping with the main root.
+func NewDesktopSyncer(cfg *config.Config, quiet bool) (*Syncer, error) {
+	s, err := NewSyncer(cfg, quiet)
+	if err != nil {
+		return nil, err
+	}
+	statePath := filepath.Join(config.ConfigDirPath(), config.DesktopStateFile)
+	if cfg.StateDirOverride != "" {
+		statePath = filepath.Join(cfg.StateDirOverride, config.DesktopStateFile)
+	}
+	if s.state, err = LoadStateFile(statePath); err != nil {
+		return nil, fmt.Errorf("failed to load desktop state: %w", err)
+	}
+	s.claudeDir = cfg.DesktopDir()
+	if s.claudeDir == "" {
+		return nil, fmt.Errorf("could not locate the Claude desktop sessions directory")
+	}
+	s.prefix = DesktopPrefix
+	s.portable = func(p string) bool { return path.Ext(p) == ".json" }
+	s.include = includeDesktopPath
+	return s, nil
+}
+
+func (s *Syncer) isPortable(rel string) bool {
+	if s.portable != nil {
+		return s.portable(rel)
+	}
+	return IsPortableContentPath(rel)
 }
 
 // errSkipUpload marks a file deferred to a later push (not an error).
@@ -154,6 +204,9 @@ func (s *Syncer) progress(event ProgressEvent) {
 }
 
 func (s *Syncer) isExcluded(relPath string) bool {
+	if s.include != nil && !s.include(relPath) {
+		return true
+	}
 	return s.cfg.IsExcluded(relPath)
 }
 
@@ -161,6 +214,9 @@ func (s *Syncer) isExcluded(relPath string) bool {
 // configured scope ("full" by default, or "sessions" for portable data only)
 // and any sync_paths override, with scope acting as a ceiling.
 func (s *Syncer) syncPaths() []string {
+	if s.prefix != "" {
+		return []string{"."}
+	}
 	return s.cfg.GetEffectiveSyncPaths()
 }
 
@@ -184,6 +240,13 @@ func (s *Syncer) log(format string, args ...interface{}) {
 
 func (s *Syncer) Push(ctx context.Context) (*SyncResult, error) {
 	result := &SyncResult{}
+
+	// A vanished desktop dir must never read as "everything deleted"
+	if s.prefix != "" {
+		if _, err := os.Stat(s.claudeDir); err != nil {
+			return nil, fmt.Errorf("desktop sessions dir unavailable: %w", err)
+		}
+	}
 
 	s.progress(ProgressEvent{Action: "scan", Path: "Detecting changes..."})
 
@@ -296,7 +359,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 	s.progress(ProgressEvent{Action: "scan", Path: "Fetching remote file list..."})
 
 	// List all remote objects
-	remoteObjects, err := s.storage.List(ctx, "")
+	remoteObjects, err := s.storage.List(ctx, s.prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list remote objects: %w", err)
 	}
@@ -449,8 +512,13 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 	}
 	hash := HashBytes(data) // hash exactly what was read, before any path rewriting
 
+	// The desktop app rewrites its index non-atomically; never upload a torn file.
+	if s.prefix != "" && path.Ext(relativePath) == ".json" && !json.Valid(data) {
+		return errSkipUpload
+	}
+
 	// Replace machine-specific paths with portable tokens in session content
-	if IsPortableContentPath(relativePath) {
+	if s.isPortable(relativePath) {
 		data = s.paths.NormalizeContent(relativePath, data)
 	}
 
@@ -502,7 +570,7 @@ func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey strin
 	}
 
 	// Replace portable tokens with this device's paths in session content
-	if IsPortableContentPath(relativePath) {
+	if s.isPortable(relativePath) {
 		data = s.paths.ResolveContent(relativePath, data)
 	}
 
@@ -604,7 +672,7 @@ func (s *Syncer) uploadManifest(ctx context.Context) error {
 	}
 
 	// Upload
-	remoteKey := ManifestKey + ".age"
+	remoteKey := s.prefix + ManifestKey + ".age"
 	if err := s.storage.Upload(ctx, remoteKey, encrypted); err != nil {
 		return fmt.Errorf("failed to upload manifest: %w", err)
 	}
@@ -615,7 +683,7 @@ func (s *Syncer) uploadManifest(ctx context.Context) error {
 // downloadManifest downloads and parses the file manifest from remote storage.
 // Returns nil if no manifest exists (backward compatibility with older syncs).
 func (s *Syncer) downloadManifest(ctx context.Context) (*FileManifest, error) {
-	remoteKey := ManifestKey + ".age"
+	remoteKey := s.prefix + ManifestKey + ".age"
 
 	// Download
 	encrypted, err := s.storage.Download(ctx, remoteKey)
@@ -649,13 +717,16 @@ func (s *Syncer) downloadManifest(ctx context.Context) (*FileManifest, error) {
 
 func (s *Syncer) remoteKey(relativePath string) string {
 	// Normalize machine-specific path segments, add .age extension
-	return s.paths.NormalizeRelPath(relativePath) + ".age"
+	return s.prefix + s.paths.NormalizeRelPath(relativePath) + ".age"
 }
 
 // localPath maps a remote key back to a local relative path. ok is false when
 // the key uses a path_map token this device doesn't define.
 func (s *Syncer) localPath(remoteKey string) (string, bool) {
-	return s.paths.ResolveRelPath(strings.TrimSuffix(remoteKey, ".age"))
+	if !strings.HasPrefix(remoteKey, s.prefix) {
+		return "", false
+	}
+	return s.paths.ResolveRelPath(strings.TrimSuffix(strings.TrimPrefix(remoteKey, s.prefix), ".age"))
 }
 
 // buildRemoteMap maps remote objects to local relative paths, skipping
@@ -667,6 +738,10 @@ func (s *Syncer) buildRemoteMap(remoteObjects []storage.ObjectInfo) (remoteFiles
 	for _, obj := range remoteObjects {
 		// Skip non-encrypted files
 		if !strings.HasSuffix(obj.Key, ".age") {
+			continue
+		}
+		// The desktop namespace belongs to the desktop syncer
+		if s.prefix == "" && strings.HasPrefix(obj.Key, DesktopPrefix) {
 			continue
 		}
 		localPath, ok := s.localPath(obj.Key)
@@ -732,7 +807,7 @@ func (s *Syncer) PreviewPull(ctx context.Context) (*PullPreview, error) {
 	preview := &PullPreview{}
 
 	// List all remote objects
-	remoteObjects, err := s.storage.List(ctx, "")
+	remoteObjects, err := s.storage.List(ctx, s.prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list remote objects: %w", err)
 	}
@@ -826,7 +901,7 @@ func (s *Syncer) Diff(ctx context.Context) ([]DiffEntry, error) {
 	}
 
 	// Get remote files
-	remoteObjects, err := s.storage.List(ctx, "")
+	remoteObjects, err := s.storage.List(ctx, s.prefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list remote objects: %w", err)
 	}

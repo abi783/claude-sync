@@ -17,6 +17,9 @@ const (
 	StateFile  = "state.json"
 	AgeKeyFile = "age-key.txt"
 
+	// DesktopStateFile tracks the Claude desktop-app session index (second sync root).
+	DesktopStateFile = "state-desktop.json"
+
 	// MCPRemoteKey is the remote storage key for synced MCP server configs.
 	// The _external/ prefix separates it from ~/.claude/-relative files.
 	MCPRemoteKey = "_external/mcp-servers.json"
@@ -69,6 +72,13 @@ type Config struct {
 	//   path_map:
 	//     ~/Projects: WORK
 	PathMap map[string]string `yaml:"path_map,omitempty"`
+
+	// DesktopSessions opts in to syncing the Claude desktop app's session index
+	// (claude-code-sessions/) as a second root under the remote "_desktop/" prefix.
+	DesktopSessions bool `yaml:"desktop_sessions,omitempty"`
+
+	// DesktopDirOverride allows overriding the desktop sessions dir (for testing)
+	DesktopDirOverride string `yaml:"-"`
 
 	// ClaudeDirOverride allows overriding the default ~/.claude path (for testing)
 	ClaudeDirOverride string `yaml:"-"`
@@ -145,6 +155,25 @@ func StateFilePath() string {
 
 func AgeKeyFilePath() string {
 	return filepath.Join(ConfigDirPath(), AgeKeyFile)
+}
+
+// DesktopSessionsDir returns the Claude desktop app's session index directory
+// (macOS: ~/Library/Application Support/Claude/claude-code-sessions; Windows
+// location is unverified). Empty if the user config dir is unavailable.
+func DesktopSessionsDir() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "Claude", "claude-code-sessions")
+}
+
+// DesktopDir is DesktopSessionsDir honoring DesktopDirOverride.
+func (c *Config) DesktopDir() string {
+	if c.DesktopDirOverride != "" {
+		return c.DesktopDirOverride
+	}
+	return DesktopSessionsDir()
 }
 
 func ClaudeDir() string {
