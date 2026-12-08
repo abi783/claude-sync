@@ -332,6 +332,8 @@ union-merged on pull instead of producing a `.conflict` copy. Concurrent runs ar
 guarded by `~/.claude-sync/sync.lock`; the CLI fails fast with "retry" if the daemon
 is mid-cycle.
 
+Setup runbook for agents and humans (verified app behavior, safety rules, troubleshooting, two-Mac acceptance test): [docs/desktop-sync-agent-guide.md](docs/desktop-sync-agent-guide.md).
+
 Risks:
 
 - The desktop index format is undocumented and may change; that is why this is opt-in.
